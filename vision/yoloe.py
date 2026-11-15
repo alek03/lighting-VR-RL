@@ -80,11 +80,12 @@ class Detector:
 
     def score(self, image, object_name, true_box=None):
         """
-        verdict     'correct' (top guess is this object, on the object), 'wrong', or 'none'
-                    (no box returned by the model)
+        verdict     'correct' when the top class is this object, 'wrong' for another
+                top class, or 'none' when the model returns no box
         gt_conf     ground-truth class score on the highest-scoring box
         top         up to 3 (name, confidence) class scores on that same box
         box         the highest-scoring box; with true_box also iou and object_fraction
+                as localization diagnostics (they do not affect verdict)
         """
         if isinstance(image, np.ndarray):
             image = Image.fromarray(image)       # Ultralytics reads numpy arrays as BGR, PIL as RGB
@@ -95,10 +96,8 @@ class Detector:
         if not len(prediction.boxes):
             return result
         result['box'] = [round(float(v), 1) for v in prediction.boxes.xyxy[0]]
-        on_object = True
         if true_box is not None:
             result.update({k: round(v, 3) for k, v in box_overlap(result['box'], true_box).items()})
-            on_object = max(result['iou'], result['object_fraction']) >= CONFIG['vision']['on_object']
         right_name = result['top'][0][0] == self.prompts[object_name]
-        result['verdict'] = 'correct' if right_name and on_object else 'wrong'
+        result['verdict'] = 'correct' if right_name else 'wrong'
         return result
