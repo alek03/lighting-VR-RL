@@ -20,7 +20,10 @@ from PIL import Image
 
 from unreal_bridge import CONFIG, mask_box, object_catalog
 
-POSITION_FIELDS = ['object', 'elevation', 'azimuth', 'light_x', 'light_y', 'light_z', 'fov', 'frame']
+POSITION_FIELDS = [
+    'object', 'camera_azimuth', 'camera_elevation',
+    'elevation', 'azimuth', 'light_x', 'light_y', 'light_z', 'fov', 'frame'
+]
 SWEEP_FIELDS = POSITION_FIELDS + [
     'verdict', 'confidence', 'gt_conf', 'top1', 'top1_conf',
     'top2', 'top2_conf', 'top3', 'top3_conf',
@@ -101,18 +104,32 @@ def score(out, collection=None):
         writer.writeheader()
         for k, row in enumerate(positions):
             name = row['object']
-            if name not in truth:
-                truth[name] = mask_box(np.asarray(Image.open(out / 'frames' / name / 'mask.png')) > 0)
-                print('scoring', name, flush=True)
-            r = detector.score(str(out / row['frame']), name, true_box=truth[name])
+            camera_el = int(row['camera_elevation'])
+            camera_az = int(row['camera_azimuth'])
+            truth_key = (name, camera_el, camera_az)
+            if truth_key not in truth:
+                # Legacy implementation:
+                # truth[name] = mask_box(np.asarray(Image.open(out / 'frames' / name / 'mask.png')) > 0)
+
+                mask_name = 'mask_cam_el%02d_az%03d.png' % (camera_el, camera_az)
+                mask_path = out / 'frames' / name / mask_name
+                if not mask_path.is_file():
+                    raise FileNotFoundError(
+                        'Missing camera mask: %s' % mask_path
+                    )
+
+                mask = np.asarray(Image.open(mask_path).convert('RGB'))
+                truth[truth_key] = mask_box(mask.max(axis=2) > 0)
+                print('scoring', name, camera_el, camera_az, flush=True)
+            r = detector.score(str(out / row['frame']), name, true_box=truth[truth_key])
             row.update(verdict=r['verdict'], confidence=r['confidence'], gt_conf=r['gt_conf'])
             for i, (guess, conf) in enumerate(r['top'], 1):
                 row['top%d' % i], row['top%d_conf' % i] = guess, conf
             if r['box']:
                 row.update(zip(['box_x0', 'box_y0', 'box_x1', 'box_y1'], r['box']))
                 row.update(iou=r.get('iou'), object_fraction=r.get('object_fraction'))
-            if truth[name]:
-                row.update(zip(['truth_x0', 'truth_y0', 'truth_x1', 'truth_y1'], truth[name]))
+            if truth[truth_key]:
+                row.update(zip(['truth_x0', 'truth_y0', 'truth_x1', 'truth_y1'], truth[truth_key]))
             writer.writerow(row)
     print('wrote', out / 'sweep.csv')
 
