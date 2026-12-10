@@ -1,4 +1,4 @@
-"""Layer-16 YOLOE features, average-pooled to a 2x2 grid: one 1536-vector per sweep image.
+"""Layer-19 YOLOE features, max-pooled to a 4x4 grid: one 12288-vector per sweep image.
 
 Uses the image only (no ground-truth mask). Run from the repo root (GPU 2 here,
 so it stays off Namra's GPU):
@@ -24,8 +24,8 @@ SWEEPS = [  # (sweep folder, the object catalog its scores were computed with)
     ("sweep_common_2026-11-10", "objectlab_objects.json"),
     ("sweep_fab_2026-11-10", "objectlab_objects2.json"),
 ]
-LAYER = 16        # feature map: 384 channels x 80 x 80
-POOL = 2          # pool the 80x80 grid down to POOL x POOL
+LAYER = 19        # feature map: 768 channels x 40 x 40
+POOL = 4          # max-pool the 40x40 grid down to POOL x POOL (each cell = a 10x10 block)
 OUT_DIR = "outputs/image_state/features"
 DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 
@@ -48,14 +48,19 @@ def load_model(catalog):
     model.model.model[LAYER].register_forward_hook(save_map)
     return model
 
+def permute(img, angle, dx, dy):
+    # rotate by `angle` degrees, move dx px right / dy px down; the gaps repeat the image's edge pixels
+    big = Image.fromarray(np.pad(np.asarray(img), ((80, 80), (80, 80), (0, 0)), mode="edge"))  # 640x640 -> 800x800, edge-copied border
+    big = big.rotate(angle, resample=Image.BILINEAR)                                            # corners now come from the border, not grey
+    return big.crop((80 - dx, 80 - dy, 80 - dx + 640, 80 - dy + 640))                           # cut a 640x640 window, offset by dx, dy
 
-def image_features(model, image_path):
-    # run the image, grab the feature map, average each quarter -> (384 * 2 * 2,) = (1536,)
-    model.predict(Image.open(image_path), device=DEVICE, verbose=False)
-    fmap = saved["map"][0]                           # (384, 80, 80)
-    pooled = F.adaptive_avg_pool2d(fmap, POOL)       # (384, 2, 2)
-    pooled = pooled.permute(1, 2, 0)                 # (2, 2, 384): one 384-list per quarter
-    return pooled.flatten().float().cpu().numpy()    # (1536,): top-left, top-right, bottom-left, bottom-right
+def image_features(model, img):
+    # run the image, grab the feature map, keep the max of each grid cell -> (768 * 4 * 4,) = (12288,)
+    model.predict(img, device=DEVICE, verbose=False)
+    fmap = saved["map"][0]                           # (768, 40, 40)
+    pooled = F.adaptive_max_pool2d(fmap, POOL)       # (768, 4, 4)
+    pooled = pooled.permute(1, 2, 0)                 # (4, 4, 768): one 768-list per grid cell
+    return pooled.flatten().float().cpu().numpy()    # (12288,): 16 cells, row by row from the top-left
 
 
 def main():
@@ -67,12 +72,12 @@ def main():
 
         vectors = []
         for i, row in enumerate(rows):
-            vectors.append(image_features(model, f"{sweep}/{row['frame']}"))
+            vectors.append(image_features(model, Image.open(f"{sweep}/{row['frame']}")))
             if i % 600 == 0:
                 print(f"{sweep_name}: {i}/{len(rows)}", flush=True)
 
-        features = np.stack(vectors)    # (rows, 1536)
-        out = f"{OUT_DIR}/{sweep_name}_layer{LAYER}_grid{POOL}.npy"
+        features = np.stack(vectors)    # (rows, 12288)
+        out = f"{OUT_DIR}/{sweep_name}_layer{LAYER}_grid{POOL}_max.npy"
         np.save(out, features)
         print(f"saved {out} {features.shape}")
 

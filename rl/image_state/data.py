@@ -1,4 +1,5 @@
 import csv
+import os
 import numpy as np
 
 ELEVATIONS = [5, 25, 45, 65, 85]
@@ -28,6 +29,45 @@ def load_sweep(csv_path, features_path):
         scores[o, e, a] = gt - rival
 
     return names, scores, features
+
+
+def remove_never_correct(scores, *arrays):
+    # keep only objects YOLOE gets right under some, but not all, of the 60 lights
+    # (removes objects no lighting can fix, and the few that are always right)
+    # scores and every other array are indexed by object first, and are filtered the same way
+    n_correct = (scores > 0).sum(axis=(1, 2))      # (objects,)
+    keep = (n_correct > 0) & (n_correct < 60)       # (objects,) True/False
+    return [scores[keep]] + [a[keep] for a in arrays]
+
+
+def load_objects(sweep, drop_never_correct):
+    # everything the env needs for one sweep, each indexed by object first:
+    # [scores, image features, YOLOE's top1-top2 gap, YOLOE's top-1 guess, image file path]
+    csv_path = f"/opt/Unrealprojects/lighting-VR-RL/outputs/{sweep}/sweep.csv"
+    _, scores, features = load_sweep(csv_path, f"outputs/image_state/features/{sweep}_layer19_grid4_max.npy")
+    gap, top1, frames = load_detections(csv_path)
+    if drop_never_correct:
+        return remove_never_correct(scores, features, gap, top1, frames)
+    return [scores, features, gap, top1, frames]
+
+
+def load_detections(csv_path):
+    # YOLOE's own output at every position, without the true label
+    rows = list(csv.DictReader(open(csv_path)))
+    names = sorted({row["object"] for row in rows})
+    gap = np.zeros((len(names), len(ELEVATIONS), len(AZIMUTHS)), dtype=np.float32)
+    top1 = np.empty((len(names), len(ELEVATIONS), len(AZIMUTHS)), dtype=object)
+    frames = np.empty((len(names), len(ELEVATIONS), len(AZIMUTHS)), dtype=object)   # image file path at each position
+
+    for row in rows:
+        o = names.index(row["object"])
+        e = ELEVATIONS.index(int(row["elevation"]))
+        a = AZIMUTHS.index(int(row["azimuth"]))
+        gap[o, e, a] = float(row["top1_conf"]) - float(row["top2_conf"])   # how decisive YOLOE is
+        top1[o, e, a] = row["top1"]                                          # YOLOE's top guess, e.g. "remote control"
+        frames[o, e, a] = f"{os.path.dirname(csv_path)}/{row['frame']}"      # e.g. .../frames/Mug/el45_az090.png
+
+    return gap, top1, frames
 
 
 
