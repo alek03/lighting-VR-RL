@@ -115,6 +115,8 @@ from pathlib import Path
 os.environ.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 from PIL import Image
 from ultralytics import YOLOE
 from ultralytics.models.yolo.segment import SegmentationPredictor
@@ -124,6 +126,10 @@ from unreal_bridge import mask_box, object_catalog
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((REPO / 'config.json').read_text())
+FEATURE_LAYER = 19
+FEATURE_POOL = 2
+FEATURE_LAYER = 19
+FEATURE_POOL = 2
 
 
 def prompt(name):
@@ -197,7 +203,7 @@ class ClassScorePredictor(SegmentationPredictor):
 
 
 class Detector:
-    def __init__(self, objects=None, collection='common'):
+    def __init__(self, objects=None, collection='new'):
         if objects is None:
             objects = object_catalog(collection)
 
@@ -206,6 +212,15 @@ class Detector:
 
         self.model = YOLOE(str(REPO / CONFIG['vision']['model']))
         self.model.set_classes(self.names)
+        feature_state = {'map': None, 'enabled': False}
+        self._feature_state = feature_state
+
+        def capture_feature_map(_module, _inputs, output):
+            if feature_state['enabled']:
+                feature_state['map'] = output
+
+        self._feature_hook = self.model.model.model[FEATURE_LAYER].register_forward_hook(
+            capture_feature_map)
 
         self.device = 'cuda:%d' % CONFIG['gpu']
 
@@ -223,20 +238,31 @@ class Detector:
             model=self.model.model, verbose=False
         )
 
-    def score(self, image, object_name, true_box=None):
+    def _image_features(self):
+        fmap = self._feature_state['map']
+        if not isinstance(fmap, torch.Tensor) or fmap.ndim != 4:
+            raise RuntimeError('YOLOE layer %d did not return a 4D feature map' % FEATURE_LAYER)
+        pooled = F.adaptive_avg_pool2d(fmap, (FEATURE_POOL, FEATURE_POOL))
+        features = pooled.permute(0, 2, 3, 1).reshape(fmap.shape[0], -1)[0].float().cpu().numpy()
+        self._feature_state['map'] = None
+        return features
+
+    def score(self, image, object_name, true_box=None, return_features=False):
         """
-        Select the strongest nearby candidate where GT is top-1.
-        Otherwise, retain the strongest nearby prediction and its
-        ground-truth class confidence.
+        Select the highest-confidence valid candidate without ground-truth
+        guidance. Report target-class scores for that candidate; true_box, if
+        supplied, is used only for overlap diagnostics.
         """
         if isinstance(image, np.ndarray):
             image = Image.fromarray(image)
-        elif true_box is None:
-            true_box = camera_mask_box(image, object_name)
 
+        self._feature_state['map'] = None
+        self._feature_state['enabled'] = return_features
         prediction = self.model.predict(
             image, conf=0.0, device=self.device, verbose=False
         )[0]
+        self._feature_state['enabled'] = False
+        image_features = self._image_features() if return_features else None
 
         target = self.names.index(self.prompts[object_name])
         scores = prediction.class_scores
@@ -244,59 +270,40 @@ class Detector:
 
         top_classes = scores.argmax(axis=1)
         top_conf = scores.max(axis=1)
-        gt_conf = scores[:, target]
 
         valid = (
             (boxes[:, 2] > boxes[:, 0])
             & (boxes[:, 3] > boxes[:, 1])
         )
-
-        if true_box is not None:
-            # Reject boxes that are mostly outside the target.
-            valid &= np.array([
-                box_overlap(box, true_box)['object_fraction'] >= 0.5
-                for box in boxes
-            ])
-
-            # Find nearby boxes where GT is the top-1 class.
-            correct = np.flatnonzero(
-                valid & (top_classes == target) & (gt_conf >= 0.05)
-            )
-        else:
-            correct = np.array([], dtype=int)
-
         nearby = np.flatnonzero(valid)
 
-        # Prefer the strongest correctly classified nearby box.
-        if len(correct):
-            best = correct[gt_conf[correct].argmax()]
-
-        # Otherwise, preserve the strongest nearby prediction.
-        elif len(nearby):
-            best = nearby[top_conf[nearby].argmax()]
-
-        else:
-            return {
+        if not len(nearby):
+            result = {
                 'verdict': 'none',
                 'confidence': 0.0,
                 'gt_conf': 0.0,
                 'top': [],
-                'box': None
+                'box': None,
             }
+            if image_features is not None:
+                result['image_features'] = image_features
+            return result
 
+        best = nearby[top_conf[nearby].argmax()]
         ranked = rank_class_scores(scores[best], self.names, target)
 
         verdict = (
-            'none' if top_conf[best] < 0.05
-            else 'correct' if top_classes[best] == target
+            'correct' if top_classes[best] == target
             else 'wrong'
         )
 
         result = {
             'verdict': verdict,
             **ranked,
-            'box': [round(float(v), 1) for v in boxes[best]]
+            'box': [round(float(v), 1) for v in boxes[best]],
         }
+        if image_features is not None:
+            result['image_features'] = image_features
 
         if true_box is not None:
             result.update({

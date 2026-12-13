@@ -14,8 +14,9 @@
   },
   "image": {
     "size": 640,
-    "supersample": 2,
-    "settle_frames": 0
+    "supersample": 1,
+    "settle_frames": 0,
+    "capture_format": "bmp"
   },
   "light": {
     "radius_cm": 120,

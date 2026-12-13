@@ -46,6 +46,17 @@ def _project(command, **args):
     return objectlab_bridge.dispatch(dict(args, command=command, world='editor'))
 
 
+def _spawner(collection):
+    if collection == 'new':
+        import objectlab_downloaded
+        _, spawner, _ = objectlab_downloaded.context('editor')
+    elif collection == 'common':
+        _, spawner, _ = objectlab_bridge.context('editor')
+    else:
+        raise ValueError('collection must be common or new')
+    return spawner
+
+
 def _export(path):
     directory, filename = os.path.split(path)
     unreal.RenderingLibrary.export_render_target(_world(), _target, directory, filename)
@@ -58,8 +69,16 @@ def ping(req):
 
 
 def spawn(req):
-    r = _project('spawn', object=req['object'], collection=req.get('collection', 'common'))
-    return {'object': r['object_name'], 'centre': r['object_bounds_center_cm']}
+    collection = req.get('collection', 'common')
+    r = _project('spawn', object=req['object'], collection=collection)
+    obj = _spawner(collection).get_editor_property('CurrentObject')
+    bounds_center, bounds_extent = obj.get_actor_bounds(False)
+    return {
+        'object': r['object_name'],
+        'centre': r['object_bounds_center_cm'],
+        'bounds_center': [bounds_center.x, bounds_center.y, bounds_center.z],
+        'bounds_extent': [bounds_extent.x, bounds_extent.y, bounds_extent.z],
+    }
 
 
 def remove(req):
@@ -124,14 +143,7 @@ def capture_mask(req):
     """Save a picture of the object alone, as depth (distance from the camera): empty space is 0,
     the object is not, whatever its colour or material. The camera's settings are restored after."""
     collection = req.get('collection', 'common')
-    if collection == 'new':
-        import objectlab_downloaded
-        _, spawner, _ = objectlab_downloaded.context('editor')
-    elif collection == 'common':
-        _, spawner, _ = objectlab_bridge.context('editor')
-    else:
-        raise ValueError('collection must be common or new')
-    obj = spawner.get_editor_property('CurrentObject')
+    obj = _spawner(collection).get_editor_property('CurrentObject')
     comp = _camera.capture_component2d
     try:
         comp.show_only_actor_components(obj)
@@ -160,7 +172,31 @@ def cleanup(req):
     return {}
 
 
-COMMANDS = {f.__name__: f for f in (ping, spawn, remove, set_camera, set_light, capture, capture_mask, cleanup)}
+def capture_observation(req):
+    """Apply camera and light updates together, then capture the RGB frame."""
+    set_camera({
+        'size': req['size'],
+        'location': req['camera_location'],
+        'rotation': req['camera_rotation'],
+        'fov': req['fov'],
+    })
+    set_light({
+        'location': req['light_location'],
+        'target': req['light_target'],
+    })
+    yield
+    comp = _camera.capture_component2d
+    for _ in range(int(req.get('settle_frames', 0))):
+        comp.capture_scene()
+        yield
+    comp.capture_scene()
+    _export(req['path'])
+    return {}
+
+
+COMMANDS = {f.__name__: f for f in (
+    ping, spawn, remove, set_camera, set_light, capture, capture_observation,
+    capture_mask, cleanup)}
 
 
 # -- the socket, checked once per frame ---------------------------------------------------------

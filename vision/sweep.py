@@ -31,7 +31,7 @@ SWEEP_FIELDS = POSITION_FIELDS + [
     'truth_x0', 'truth_y0', 'truth_x1', 'truth_y1']
 
 
-def render(out, objects=None, collection='common', warmup_seconds=30.0):
+def render(out, objects=None, collection='common', warmup_seconds=0.0):
     if not np.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError('warmup_seconds must be finite and nonnegative')
     from unreal_bridge import Unreal
@@ -90,6 +90,21 @@ def render(out, objects=None, collection='common', warmup_seconds=30.0):
                   % (k + 1, len(todo), name, minutes, minutes / (k + 1) * (len(todo) - k - 1)), flush=True)
 
 
+def preview(out, name, collection='common'):
+    from unreal_bridge import Unreal
+    catalog = object_catalog(collection)
+    if name not in catalog:
+        raise ValueError('Object is outside selected collection: %s' % name)
+    out.mkdir(parents=True, exist_ok=True)
+    with Unreal(collection=collection) as ue:
+        ue.spawn(name)
+        ue.set_light(CONFIG['light']['azimuths'][0], CONFIG['light']['elevations'][0])
+        Image.fromarray(ue.capture()).save(out / 'preview.png')
+        Image.fromarray(ue.capture_mask().astype(np.uint8) * 255).save(out / 'mask.png')
+    print('wrote', out / 'preview.png')
+    print('wrote', out / 'mask.png')
+
+
 def score(out, collection=None):
     from vision.yoloe import Detector
     settings = json.loads((out / 'settings.json').read_text())
@@ -136,15 +151,20 @@ def score(out, collection=None):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('step', choices=['render', 'score'])
+    ap.add_argument('step', choices=['render', 'score', 'preview'])
     ap.add_argument('--out', type=Path, required=True, help='sweep folder, e.g. outputs/sweep_2026-10-17')
     ap.add_argument('--objects', nargs='+', help='render only these objects (default: all)')
-    ap.add_argument('--warmup-seconds', type=float, default=30.0,
-                    help='render and discard frames after each spawn (default: 30 seconds)')
+    ap.add_argument('--warmup-seconds', type=float, default=0.0,
+                    help='render and discard frames after each spawn (default: no warmup)')
     ap.add_argument('--collection', choices=['common', 'new'], default=None,
                     help='spawner collection (render default: common; score: saved collection)')
+    ap.add_argument('--object', help='object to spawn for a single-image preview')
     args = ap.parse_args()
     if args.step == 'render':
         render(args.out, args.objects, args.collection or 'common', args.warmup_seconds)
+    elif args.step == 'preview':
+        if not args.object:
+            ap.error('preview requires --object')
+        preview(args.out, args.object, args.collection or 'common')
     else:
         score(args.out, args.collection)

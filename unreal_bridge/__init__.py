@@ -54,6 +54,31 @@ def light_position(centre, camera_location, azimuth, elevation, radius):
     return (centre + radius * direction).tolist()
 
 
+def camera_position(centre, base_location, azimuth, elevation):
+    """Orbit around an object at the configured camera distance and return its location."""
+    centre = np.asarray(centre, dtype=float)
+    offset = np.asarray(base_location, dtype=float) - centre
+    radius = np.linalg.norm(offset)
+    if radius <= 1e-9:
+        raise ValueError('camera location must differ from the object centre')
+
+    toward_base = offset.copy()
+    toward_base[2] = 0.0
+    horizontal_radius = np.linalg.norm(toward_base)
+    if horizontal_radius <= 1e-9:
+        raise ValueError('configured camera must have a horizontal offset from the object')
+    toward_base /= horizontal_radius
+    right = np.array([toward_base[1], -toward_base[0], 0.0])
+
+    azimuth_radians = math.radians(azimuth)
+    elevation_radians = math.radians(elevation)
+    horizontal = (math.cos(azimuth_radians) * toward_base
+                  + math.sin(azimuth_radians) * right)
+    direction = (math.cos(elevation_radians) * horizontal
+                 + np.array([0.0, 0.0, math.sin(elevation_radians)]))
+    return (centre + radius * direction).tolist()
+
+
 def mask_box(mask):
     """[x0, y0, x1, y1] box around the True pixels of a mask (None if there are none)."""
     ys, xs = np.nonzero(mask)
@@ -98,46 +123,41 @@ class Unreal:
         return object_catalog(self.collection, self.config)
 
     def spawn(self, name):
-        """Put an object on the table (replacing any other); returns its centre. Waits until
-        the object is drawn: the first time an object is used, Unreal takes a moment to prepare it.
-        If camera.fill is set in config.json, then aims and zooms the camera at the object."""
-        self.centre = self.call('spawn', object=name)['centre']
-        # Do not test a new object through the previous object's narrow zoom.
+        """Spawn an object and use actor bounds for approximate camera-fill framing."""
+        result = self.call('spawn', object=name)
+        if 'bounds_center' not in result or 'bounds_extent' not in result:
+            raise RuntimeError(
+                'Unreal bridge is running an older server.py; restart Unreal to load actor-bounds support')
+        self.centre = result['centre']
+        self.bounds_center = result['bounds_center']
+        self.bounds_extent = result['bounds_extent']
         self.set_camera()
-        for _ in range(100):
-            if self.capture_mask().any():
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError(name + ' did not appear in the camera view')
         if self.config['camera'].get('fill'):
             self.zoom_to_object(self.config['camera']['fill'])
         return self.centre
 
     def zoom_to_object(self, fill):
-        """Turn the camera to the object and zoom until its larger side spans `fill` of the picture.
-        The camera stays in place. It aims at the object as drawn (its mask), not its stored
-        centre, which is off for some models."""
-        fov = self.config['camera']['fov']
-        self.set_camera(rotation=look_at(self.camera['location'], self.centre), fov=fov)
-        # Camera changes can briefly produce an empty mask while rendering catches up.
-        box = None
-        for _ in range(100):
-            box = self.true_box()
-            if box is not None:
-                break
-            time.sleep(0.1)
-        if box is None:
-            raise RuntimeError('Object mask stayed empty after aiming camera; cannot calculate zoom')
-        x0, y0, x1, y1 = [v / self.config['image']['size'] for v in box]   # 0 to 1
-        pitch, yaw, roll = self.camera['rotation']
-        # Turn by how far the object is off-centre, then zoom by how much of the picture it takes up.
-        rotation = [pitch - ((y0 + y1) / 2 - 0.5) * fov, yaw + ((x0 + x1) / 2 - 0.5) * fov, roll]
-        self.set_camera(rotation=rotation, fov=fov * max(x1 - x0, y1 - y0) / fill)
+        """Aim at actor bounds and estimate FOV for the requested frame fill."""
+        if not hasattr(self, 'bounds_center') or self.bounds_center is None:
+            raise RuntimeError('spawn an object before fitting camera fill')
+        if not 0.0 < fill <= 1.0:
+            raise ValueError('camera fill must be greater than 0 and at most 1')
+        camera_location = self.camera['location']
+        center = np.asarray(self.bounds_center, dtype=float)
+        extent = np.asarray(self.bounds_extent, dtype=float)
+        distance = float(np.linalg.norm(center - np.asarray(camera_location, dtype=float)))
+        radius = float(np.linalg.norm(extent))
+        if distance <= 1e-9:
+            raise ValueError('camera location must differ from object bounds center')
+        fov = math.degrees(2.0 * math.atan2(radius, distance * fill))
+        fov = min(170.0, max(1.0, fov))
+        self.set_camera(rotation=look_at(camera_location, self.bounds_center), fov=fov)
 
     def remove(self):
         self.call('remove')
         self.centre = None
+        self.bounds_center = None
+        self.bounds_extent = None
 
     def set_camera(self, location=None, rotation=None, fov=None):
         """Move, turn or zoom the camera. Anything left out keeps its config.json value."""
@@ -146,6 +166,14 @@ class Unreal:
                        'fov': fov or c['fov']}
         size = self.config['image']['size'] * self.config['image']['supersample']
         self.call('set_camera', size=size, **self.camera)
+
+    def set_camera_position(self, azimuth, elevation):
+        """Orbit around the object and aim the camera at its stored centre."""
+        if self.centre is None:
+            raise RuntimeError('spawn an object before moving the camera around it')
+        base_location = self.config['camera']['location']
+        location = camera_position(self.centre, base_location, azimuth, elevation)
+        self.set_camera(location=location, rotation=look_at(location, self.centre))
 
     def set_light(self, azimuth, elevation, radius=None):
         """Put the flashlight on the dome around the object, pointing at it."""
@@ -157,6 +185,33 @@ class Unreal:
     def set_light_at(self, location, target):
         """Put the flashlight at any point, pointing at `target`."""
         self.call('set_light', location=list(location), target=list(target))
+
+    def capture_observation(self, camera_azimuth, camera_elevation, azimuth, elevation):
+        """Set camera and light and capture RGB in one Unreal command."""
+        if self.centre is None:
+            raise RuntimeError('spawn an object before capturing an observation')
+        location = camera_position(
+            self.centre, self.config['camera']['location'],
+            camera_azimuth, camera_elevation)
+        rotation = look_at(location, self.centre)
+        fov = self.camera['fov']
+        self.camera = {'location': location, 'rotation': rotation, 'fov': fov}
+        light = light_position(
+            self.centre, location, azimuth, elevation,
+            self.config['light']['radius_cm'])
+        image_size = self.config['image']['size']
+        path = self._render(
+            'capture_observation',
+            size=image_size * self.config['image']['supersample'],
+            camera_location=location,
+            camera_rotation=rotation,
+            fov=fov,
+            light_location=light,
+            light_target=list(self.centre),
+            settle_frames=self.config['image']['settle_frames'])
+        return np.asarray(
+            Image.open(path).convert('RGB').resize(
+                (image_size, image_size), Image.LANCZOS))
 
     def capture(self):
         """Picture from the camera, as a numpy RGB array (size x size from config.json)."""
@@ -177,7 +232,10 @@ class Unreal:
         return mask_box(self.capture_mask() if mask is None else mask)
 
     def _render(self, command, **args):
-        path = os.path.join(self.tmp, command + '.png')
+        capture_format = str(self.config['image'].get('capture_format', 'png')).strip().lower().lstrip('.')
+        if capture_format not in ('png', 'bmp'):
+            raise ValueError('capture_format must be png or bmp')
+        path = os.path.join(self.tmp, '%s.%s' % (command, capture_format))
         if os.path.exists(path):
             os.remove(path)
         self.call(command, path=path, **args)
