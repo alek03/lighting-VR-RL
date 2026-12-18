@@ -47,8 +47,24 @@ def _project(command, **args):
 
 
 def _export(path):
-    directory, filename = os.path.split(path)
-    unreal.RenderingLibrary.export_render_target(_world(), _target, directory, filename)
+    """Save the picture as BMP: uncompressed, so about 5x faster to write than PNG."""
+    options = unreal.ImageWriteOptions()
+    options.set_editor_property('format', unreal.DesiredImageFormat.BMP)
+    options.set_editor_property('overwrite_file', True)
+    options.set_editor_property('async_', False)     # finish writing before we reply
+    unreal.ImageWriteBlueprintLibrary.export_to_disk(_target, path, options)
+
+
+def _current_object(collection):
+    """The object on the table right now."""
+    if collection == 'new':
+        import objectlab_downloaded
+        _, spawner, _ = objectlab_downloaded.context('editor')
+    elif collection == 'common':
+        _, spawner, _ = objectlab_bridge.context('editor')
+    else:
+        raise ValueError('collection must be common or new')
+    return spawner.get_editor_property('CurrentObject')
 
 
 # -- commands ---------------------------------------------------------------------------------
@@ -85,6 +101,12 @@ def set_camera(req):
     _camera.set_actor_location_and_rotation(unreal.Vector(*req['location']),
                                             unreal.Rotator(roll=roll, pitch=pitch, yaw=yaw), False, False)
     _camera.capture_component2d.set_editor_property('fov_angle', float(req['fov']))
+    # FXAA smooths edges within one frame, so a 640 picture needs no 1280 render to look smooth
+    fxaa = bool(req.get('fxaa', False))
+    flags = [unreal.EngineShowFlagsSetting(show_flag_name=name, enabled=fxaa) for name in ('AntiAliasing', 'TemporalAA')]
+    _camera.capture_component2d.set_editor_property('show_flag_settings', flags)
+    if fxaa:
+        unreal.SystemLibrary.execute_console_command(_world(), 'r.AntiAliasingMethod 1')   # 1 = FXAA
     return {}
 
 
@@ -123,15 +145,7 @@ def capture(req):
 def capture_mask(req):
     """Save a picture of the object alone, as depth (distance from the camera): empty space is 0,
     the object is not, whatever its colour or material. The camera's settings are restored after."""
-    collection = req.get('collection', 'common')
-    if collection == 'new':
-        import objectlab_downloaded
-        _, spawner, _ = objectlab_downloaded.context('editor')
-    elif collection == 'common':
-        _, spawner, _ = objectlab_bridge.context('editor')
-    else:
-        raise ValueError('collection must be common or new')
-    obj = spawner.get_editor_property('CurrentObject')
+    obj = _current_object(req.get('collection', 'common'))
     comp = _camera.capture_component2d
     try:
         comp.show_only_actor_components(obj)
@@ -144,6 +158,23 @@ def capture_mask(req):
         comp.set_editor_property('primitive_render_mode', unreal.SceneCapturePrimitiveRenderMode.PRM_RENDER_SCENE_PRIMITIVES)
         comp.set_editor_property('capture_source', unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
         comp.clear_show_only_components()
+    return {}
+
+
+_home = {}   # where the current object was spawned, so repeated nudges never drift
+
+
+def nudge(req):
+    """Move the object dx, dy cm and turn it yaw degrees, measured from where it was spawned."""
+    obj = _current_object(req.get('collection', 'common'))
+    key = obj.get_path_name()
+    if key not in _home:                      # a new object: remember its spawn pose
+        _home.clear()
+        _home[key] = (obj.get_actor_location(), obj.get_actor_rotation())
+    loc, rot = _home[key]
+    obj.set_actor_location_and_rotation(
+        unreal.Vector(loc.x + float(req['dx']), loc.y + float(req['dy']), loc.z),
+        unreal.Rotator(roll=rot.roll, pitch=rot.pitch, yaw=rot.yaw + float(req['yaw'])), False, False)
     return {}
 
 
@@ -160,7 +191,7 @@ def cleanup(req):
     return {}
 
 
-COMMANDS = {f.__name__: f for f in (ping, spawn, remove, set_camera, set_light, capture, capture_mask, cleanup)}
+COMMANDS = {f.__name__: f for f in (ping, spawn, remove, set_camera, set_light, capture, capture_mask, nudge, cleanup)}
 
 
 # -- the socket, checked once per frame ---------------------------------------------------------

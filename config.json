@@ -1,10 +1,10 @@
 {
-  "gpu": 1,
+  "gpu": 3,
   "unreal": {
     "engine": "/opt/UnrealEngine/UE-5.8.2",
-    "project": "/opt/Unrealprojects/tufaelz/tufaelz.uproject",
+    "project": "/opt/Unrealprojects/tufaelz_alek/tufaelz.uproject",
     "map": "Content/XRFramework/Levels/L_XRTemplate.umap",
-    "port": 6780
+    "port": 6782
   },
   "camera": {
     "location": [943.9, -229.7, 165.0],
@@ -14,7 +14,8 @@
   },
   "image": {
     "size": 640,
-    "supersample": 2,
+    "supersample": 1,
+    "fxaa": true,
     "settle_frames": 0
   },
   "light": {

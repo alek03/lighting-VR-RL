@@ -9,7 +9,7 @@ from rl.image_state.extractor import PositionImageExtractor
 
 class lightEnv(gym.Env):
 
-    def __init__(self, scores, features, gap=None, top1=None, use_context=False, use_position=True, use_image=True, pos_repeat=1):
+    def __init__(self, scores, features, gap=None, top1=None, use_context=False, use_position=True, use_image=True, pos_repeat=1, live=None):
         # Light grid
         self.elevations = [5, 25, 45, 65, 85]
         self.azimuths = list(range(0, 360, 30))
@@ -24,6 +24,7 @@ class lightEnv(gym.Env):
         self.features = features # (objects, 5, 12, image features)
         self.gap = gap           # (objects, 5, 12) YOLOE's top1 - top2 confidence
         self.top1 = top1         # (objects, 5, 12) YOLOE's top guess, e.g. "remote control"
+        self.live = live         # None: read the arrays above; a LiveScene: render and score in Unreal instead
 
         # Booleans
         self.use_context = use_context   # add last action, gap and same-guess flag to the observation
@@ -51,10 +52,6 @@ class lightEnv(gym.Env):
         ])
         position = np.tile(position, self.pos_repeat)      # [x, y, z, x, y, z, ...]
 
-        # Image
-        here = (self.obj, self.el_idx, self.az_idx)
-        image = self.features[here]
-
         # Join pos + context + image (if turned on)
         parts = []
         if self.use_position:
@@ -64,10 +61,10 @@ class lightEnv(gym.Env):
             last_action = np.zeros(len(self.actions))              # all 0 on the first step
             if self.last_action is not None:
                 last_action[self.last_action] = 1
-            same_guess = float(self.prev is not None and self.top1[self.prev] == self.top1[here])
-            parts.append(np.concatenate([last_action, [self.gap[here], same_guess]]))
+            same_guess = float(self.prev_top1 == self.now["top1"])
+            parts.append(np.concatenate([last_action, [self.now["gap"], same_guess]]))
         if self.use_image:
-            parts.append(image)
+            parts.append(self.now["image"])
         obs = np.concatenate(parts).astype(np.float32)
         return obs
 
@@ -81,21 +78,33 @@ class lightEnv(gym.Env):
         self.obj = self.np_random.integers(len(self.scores))   # random object index
         self.steps = 0
         self.last_action = None   # no move yet
-        self.prev = None          # (object, el, az) before the last move
+        self.prev_top1 = None     # YOLOE's guess before the last move
+
+        if self.live is not None:   # put the object in the Unreal scene
+            self.live.new_episode(self.obj, self.elevations[self.el_idx], self.azimuths[self.az_idx], self.np_random)
+        self.now = self._look()
 
         obs = self._get_obs()
         return obs, {}
 
+    def _look(self):
+        # what YOLOE sees with the light here: score, image features, top1-top2 gap, top-1 guess
+        if self.live is not None:
+            return self.live.look(self.elevations[self.el_idx], self.azimuths[self.az_idx])
+        here = (self.obj, self.el_idx, self.az_idx)
+        return {"score": self.scores[here], "image": self.features[here], "gap": self.gap[here], "top1": self.top1[here]}
+
     def step(self, action):
         # Old Score
-        old_score = self.scores[self.obj, self.el_idx, self.az_idx]
+        old_score = self.now["score"]
 
-        # Move light (remember where it was and what we did)
-        self.prev = (self.obj, self.el_idx, self.az_idx)
+        # Move light (remember what YOLOE said before and what we did)
+        self.prev_top1 = self.now["top1"]
         self.last_action = int(action)
         name = self.actions[action]                                          # 2 → "cw"
         self.el_idx, self.az_idx = self._move(self.el_idx, self.az_idx, name)
-        
+        self.now = self._look()
+
         # Count
         self.steps += 1
         
@@ -106,7 +115,7 @@ class lightEnv(gym.Env):
         # Reward
         # score = conf in true obj - conf in next best obj
         # reward = new score - old score
-        reward = float(self.scores[self.obj, self.el_idx, self.az_idx] - old_score)
+        reward = float(self.now["score"] - old_score)
 
         
         # Return Observation
@@ -144,9 +153,10 @@ if __name__ == "__main__":
     test_on_fab = False          # True: train on Blender, test on fab; False: hold out a random 30% of Blender objects for testing
     learned_position = False    # True: learned position embedding added to each cell; False: concatenated
     detector_context = True     # True: also observe last action, YOLOE's top1-top2 gap, and whether its guess changed
-    run_name = "Dec3_context"   # name in TensorBoard and of the saved model
+    live = True                 # True: render each light position in Unreal and score it with YOLOE (start Unreal first)
+    run_name = "Dec10_live_speed" # name in TensorBoard and of the saved model
 
-    # Load data: [scores, image features, YOLOE's gap, YOLOE's top-1 guess, image path] per object
+    # Load data: [scores, image features, YOLOE's gap, YOLOE's top-1 guess, image path, name] per object
     blender = load_objects("sweep_common_2026-11-10", drop_never_correct)
     if test_on_fab:
         # Train on all Blender objects, test on the fab objects
@@ -157,8 +167,8 @@ if __name__ == "__main__":
         is_test = np.random.default_rng(0).permutation(n) < round(0.3 * n)   # (objects,) True/False
         train = [x[~is_test] for x in blender]
         test = [x[is_test] for x in blender]
-    train_scores, train_features, train_gap, train_top1, train_frames = train
-    test_scores, test_features, test_gap, test_top1, test_frames = test
+    train_scores, train_features, train_gap, train_top1, train_frames, train_names = train
+    test_scores, test_features, test_gap, test_top1, test_frames, test_names = test
 
     # Standardise each image feature using training-set statistics
     mean = train_features.mean(axis=(0, 1, 2))   # (12288,)
@@ -166,8 +176,14 @@ if __name__ == "__main__":
     train_features = np.clip((train_features - mean) / (std + 1e-8), -5, 5)
     test_features = np.clip((test_features - mean) / (std + 1e-8), -5, 5)
 
+    # Live: the training env renders in Unreal. Evaluation stays on the sweep (one Unreal shows one object at a time).
+    scene = None
+    if live:
+        from rl.image_state.live import LiveScene
+        scene = LiveScene(train_names, mean, std)
+
     # Environments
-    train_env = lightEnv(train_scores, train_features, train_gap, train_top1, use_context=detector_context)
+    train_env = lightEnv(train_scores, train_features, train_gap, train_top1, use_context=detector_context, live=scene)
     eval_env = lightEnv(test_scores, test_features, test_gap, test_top1, use_context=detector_context)
     eval_callback = EvalCallback(eval_env, eval_freq=10_000, n_eval_episodes=100, deterministic = False)
 
@@ -177,5 +193,5 @@ if __name__ == "__main__":
         policy_kwargs = dict(features_extractor_class=PositionImageExtractor)
 
     model = PPO("MlpPolicy", train_env, policy_kwargs=policy_kwargs, device = "cpu", verbose = 1, tensorboard_log="outputs/image_state/tensorboard")
-    model.learn(total_timesteps=1_000_000, tb_log_name=run_name, callback=eval_callback)
+    model.learn(total_timesteps=10_000, tb_log_name=run_name, callback=eval_callback)
     model.save(f"outputs/image_state/{run_name}")

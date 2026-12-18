@@ -135,6 +135,10 @@ class Unreal:
         rotation = [pitch - ((y0 + y1) / 2 - 0.5) * fov, yaw + ((x0 + x1) / 2 - 0.5) * fov, roll]
         self.set_camera(rotation=rotation, fov=fov * max(x1 - x0, y1 - y0) / fill)
 
+    def nudge(self, dx, dy, yaw):
+        """Move the object dx, dy cm and turn it yaw degrees, measured from where it was spawned."""
+        self.call('nudge', dx=float(dx), dy=float(dy), yaw=float(yaw))
+
     def remove(self):
         self.call('remove')
         self.centre = None
@@ -145,7 +149,7 @@ class Unreal:
         self.camera = {'location': location or c['location'], 'rotation': rotation or c['rotation'],
                        'fov': fov or c['fov']}
         size = self.config['image']['size'] * self.config['image']['supersample']
-        self.call('set_camera', size=size, **self.camera)
+        self.call('set_camera', size=size, fxaa=self.config['image']['fxaa'], **self.camera)
 
     def set_light(self, azimuth, elevation, radius=None):
         """Put the flashlight on the dome around the object, pointing at it."""
@@ -161,9 +165,21 @@ class Unreal:
     def capture(self):
         """Picture from the camera, as a numpy RGB array (size x size from config.json)."""
         path = self._render('capture', settle_frames=self.config['image']['settle_frames'])
+        image = Image.open(path).convert('RGB')
         size = self.config['image']['size']
-        # Rendered larger and shrunk: Unreal's scene captures get no edge smoothing otherwise.
-        return np.asarray(Image.open(path).convert('RGB').resize((size, size), Image.LANCZOS))
+        if image.size != (size, size):     # supersample > 1: rendered larger, shrink to smooth the edges
+            image = image.resize((size, size), Image.LANCZOS)
+        return np.asarray(image)
+
+    def wait_until_still(self, max_seconds=10):
+        """Take pictures until two in a row match (a new object can take a moment to finish loading)."""
+        previous = self.capture().astype(float)
+        deadline = time.monotonic() + max_seconds
+        while time.monotonic() < deadline:
+            current = self.capture().astype(float)
+            if np.abs(current - previous).mean() < 0.5:     # average change under 0.5 of 255
+                return
+            previous = current
 
     def capture_mask(self):
         """True where the object is (rendered alone as depth, so light, shadow and colour don't matter)."""
@@ -177,7 +193,7 @@ class Unreal:
         return mask_box(self.capture_mask() if mask is None else mask)
 
     def _render(self, command, **args):
-        path = os.path.join(self.tmp, command + '.png')
+        path = os.path.join(self.tmp, command + '.bmp')
         if os.path.exists(path):
             os.remove(path)
         self.call(command, path=path, **args)

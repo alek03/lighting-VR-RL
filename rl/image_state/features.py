@@ -57,7 +57,11 @@ def permute(img, angle, dx, dy):
 def image_features(model, img):
     # run the image, grab the feature map, keep the max of each grid cell -> (768 * 4 * 4,) = (12288,)
     model.predict(img, device=DEVICE, verbose=False)
-    fmap = saved["map"][0]                           # (768, 40, 40)
+    return pool(saved["map"][0])
+
+
+def pool(fmap):
+    # fmap: (768, 40, 40) feature map
     pooled = F.adaptive_max_pool2d(fmap, POOL)       # (768, 4, 4)
     pooled = pooled.permute(1, 2, 0)                 # (4, 4, 768): one 768-list per grid cell
     return pooled.flatten().float().cpu().numpy()    # (12288,): 16 cells, row by row from the top-left

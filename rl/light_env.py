@@ -2,7 +2,6 @@
 import csv
 import math
 import re
-import time
 from pathlib import Path
 
 import gymnasium as gym
@@ -126,23 +125,21 @@ class LightSearchEnv(gym.Env):
         self.live = live
         self.scene = None
         self.scorer = None
-        self.mask = None
         if self.live:
             self._open_live_backend()
 
     def _open_live_backend(self):
-        from unreal_bridge import CONFIG, Unreal
+        from unreal_bridge import Unreal
         from vision.yoloe import Detector
 
         self.scene = Unreal(collection=self.collection)
         self.scorer = Detector(collection=self.collection)
-        self.warmup_seconds = CONFIG['image'].get('warmup_seconds', 30.0)
 
     def _measure(self, azimuth, elevation):
         if not self.live:
             return self.score_table[(self.object_name, azimuth, elevation)]
         self.scene.set_light(azimuth, elevation)
-        result = self.scorer.score(self.scene.capture(), self.object_name, true_box=self.mask)
+        result = self.scorer.score(self.scene.capture(), self.object_name)
         top = result.get("top", [])
         return {
             "object": self.object_name,
@@ -195,11 +192,12 @@ class LightSearchEnv(gym.Env):
         self.steps = 0
         if self.live:
             self.scene.spawn(self.object_name)
+            # Nudge the object once per episode so it is never in exactly the same place;
+            # it then stays put while the agent moves the light.
+            self.scene.nudge(dx=self.np_random.uniform(-0.5, 0.5), dy=self.np_random.uniform(-0.5, 0.5),
+                             yaw=self.np_random.uniform(-10, 10))
             self.scene.set_light(self.azimuth, self.elevation)
-            deadline = time.monotonic() + self.warmup_seconds
-            while time.monotonic() < deadline:
-                self.scene.capture()
-            self.mask = self.scene.true_box()
+            self.scene.wait_until_still()
         self._score(self.azimuth, self.elevation)
         self.confidence = self.correct_confidence
         self.best_confidence = self.confidence

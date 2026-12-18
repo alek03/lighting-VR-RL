@@ -74,7 +74,8 @@ class Detector:
         self.model.set_classes(self.names)
         self.device = 'cuda:%d' % CONFIG['gpu']
         self.model.predictor = ClassScorePredictor(
-            overrides={'task': self.model.task, 'mode': 'predict', 'device': self.device, 'verbose': False},
+            overrides={'task': self.model.task, 'mode': 'predict', 'device': self.device, 'verbose': False,
+                       'conf': 0.0, 'save': False},
             _callbacks=self.model.callbacks)
         self.model.predictor.setup_model(model=self.model.model, verbose=False)
 
@@ -89,7 +90,7 @@ class Detector:
         """
         if isinstance(image, np.ndarray):
             image = Image.fromarray(image)       # Ultralytics reads numpy arrays as BGR, PIL as RGB
-        prediction = self.model.predict(image, conf=0.0, device=self.device, verbose=False)[0]
+        prediction = self.model.predictor(source=image)[0]   # model.predict() would replace our predictor
         target = self.names.index(self.prompts[object_name])
         ranked = rank_class_scores(prediction.class_scores, self.names, target)
         result = {'verdict': 'none', **ranked, 'box': None}

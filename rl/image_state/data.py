@@ -42,13 +42,14 @@ def remove_never_correct(scores, *arrays):
 
 def load_objects(sweep, drop_never_correct):
     # everything the env needs for one sweep, each indexed by object first:
-    # [scores, image features, YOLOE's top1-top2 gap, YOLOE's top-1 guess, image file path]
+    # [scores, image features, YOLOE's top1-top2 gap, YOLOE's top-1 guess, image file path, object name]
     csv_path = f"/opt/Unrealprojects/lighting-VR-RL/outputs/{sweep}/sweep.csv"
-    _, scores, features = load_sweep(csv_path, f"outputs/image_state/features/{sweep}_layer19_grid4_max.npy")
+    names, scores, features = load_sweep(csv_path, f"outputs/image_state/features/{sweep}_layer19_grid4_max.npy")
     gap, top1, frames = load_detections(csv_path)
+    names = np.array(names)                      # array, so it is filtered and split like the rest
     if drop_never_correct:
-        return remove_never_correct(scores, features, gap, top1, frames)
-    return [scores, features, gap, top1, frames]
+        return remove_never_correct(scores, features, gap, top1, frames, names)
+    return [scores, features, gap, top1, frames, names]
 
 
 def load_detections(csv_path):
