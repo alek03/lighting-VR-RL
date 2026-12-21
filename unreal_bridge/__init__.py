@@ -242,7 +242,7 @@ class Unreal:
         for _ in range(600):                       # the file can land just after the reply
             if os.path.exists(path) and os.path.getsize(path) > 0:
                 return path
-            time.sleep(0.05)
+            time.sleep(0.005)
         raise TimeoutError('Unreal did not write ' + path)
 
     def close(self):

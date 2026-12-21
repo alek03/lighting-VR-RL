@@ -58,8 +58,14 @@ def _spawner(collection):
 
 
 def _export(path):
-    directory, filename = os.path.split(path)
-    unreal.RenderingLibrary.export_render_target(_world(), _target, directory, filename)
+    # directory, filename = os.path.split(path)
+    # unreal.RenderingLibrary.export_render_target(_world(), _target, directory, filename)
+    """Save the picture as BMP: uncompressed, so about 5x faster to write than PNG."""
+    options = unreal.ImageWriteOptions()
+    options.set_editor_property('format', unreal.DesiredImageFormat.BMP)
+    options.set_editor_property('overwrite_file', True)
+    options.set_editor_property('async_', False)     # finish writing before we reply
+    unreal.ImageWriteBlueprintLibrary.export_to_disk(_target, path, options)
 
 
 # -- commands ---------------------------------------------------------------------------------
